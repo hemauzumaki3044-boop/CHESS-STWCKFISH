@@ -327,15 +327,39 @@ export function detectLegalMoveFromSamples(
   const legalMoves = chess.moves({ verbose: true });
   if (legalMoves.length === 0) return null;
 
-  // Compute per-square change energy relative to reference board
+  // Compute global mean brightness drift (compensates for phone camera auto-exposure shifts)
+  let driftR = 0;
+  let driftG = 0;
+  let driftB = 0;
+  let pairCount = 0;
+  for (const [sq, cur] of current.entries()) {
+    const ref = cal.refSamples.get(sq);
+    if (!ref) continue;
+    driftR += cur.r - ref.r;
+    driftG += cur.g - ref.g;
+    driftB += cur.b - ref.b;
+    pairCount++;
+  }
+  if (pairCount > 0) {
+    driftR /= pairCount;
+    driftG /= pairCount;
+    driftB /= pairCount;
+  }
+
+  // Compute per-square change energy relative to reference board (exposure-compensated)
   const deltas = new Map<Square, number>();
   const allDeltaValues: number[] = [];
 
   for (const [sq, cur] of current.entries()) {
     const ref = cal.refSamples.get(sq);
     if (!ref) continue;
+    const adjustedCur = {
+      r: cur.r - driftR * 0.75,
+      g: cur.g - driftG * 0.75,
+      b: cur.b - driftB * 0.75,
+    };
     const d =
-      rgbDist(cur, ref) +
+      rgbDist(adjustedCur, ref) +
       Math.abs(cur.stdDev - ref.stdDev) * 1.5 +
       Math.abs(cur.centerDelta - ref.centerDelta) * 1.1;
     deltas.set(sq, d);
@@ -345,21 +369,21 @@ export function detectLegalMoveFromSamples(
   allDeltaValues.sort((a, b) => b - a);
   const top1 = allDeltaValues[0] ?? 0;
   const top2 = allDeltaValues[1] ?? 0;
-  // Median noise floor (ignore subtle video compression jitter)
+  // Median noise floor (ignore camera sensor grain & compression jitter)
   const noiseFloor = allDeltaValues[Math.floor(allDeltaValues.length * 0.5)] ?? 0;
 
   // If fewer than 2 squares have changed meaningfully above noise, no move has occurred
-  const minChangeThreshold = Math.max(20, noiseFloor * 2.4 + 12);
+  const minChangeThreshold = Math.max(22, noiseFloor * 2.5 + 12);
   if (top1 < minChangeThreshold || top2 < minChangeThreshold * 0.78) {
     return null;
   }
 
-  // Guard against sudden full-screen scroll/overlay occlusion (more than 14 squares radically changed)
+  // Guard against hand/arm occluding the board or sudden camera shake
   let drasticallyChangedCount = 0;
   for (const val of allDeltaValues) {
     if (val > Math.max(30, noiseFloor * 3 + 15)) drasticallyChangedCount++;
   }
-  if (drasticallyChangedCount > 14) {
+  if (drasticallyChangedCount > 12) {
     return null;
   }
 

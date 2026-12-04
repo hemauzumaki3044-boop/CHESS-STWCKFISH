@@ -3,8 +3,9 @@ import { Chess, type Color, type Move, type PieceSymbol, type Square } from 'che
 import {
   ArrowLeftRight,
   Brain,
+  Camera,
   Crown,
-  Radio,
+  Flashlight,
   RefreshCw,
   RotateCcw,
   Square as StopIcon,
@@ -14,11 +15,12 @@ import {
   VolumeX,
   Zap,
 } from 'lucide-react';
+import { CameraCalibrationModal } from './components/CameraCalibrationModal';
+import { CameraMiniDock } from './components/CameraMiniDock';
 import { ChessBoard } from './components/ChessBoard';
 import { EvalBar } from './components/EvalBar';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
-import { ScreenScannerModal } from './components/ScreenScannerModal';
 import {
   formatEvalScore,
   SPEED_MODES,
@@ -92,16 +94,20 @@ export default function App() {
 
   const [boardSize, setBoardSize] = useState<number>(320);
 
-  // Split-Screen Board Auto-Scanner state & refs
+  // Rear Camera Live Chessboard Scanner state & refs
   const [scanMode, setScanMode] = useState<'idle' | 'calibrating' | 'scanning'>('idle');
   const [mediaStream, setMediaStream] = useState<MediaStream | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
-  const [cropBox, setCropBox] = useState<CropBox>({ x: 0.06, y: 0.06, w: 0.88, h: 0.42 });
+  const [cropBox, setCropBox] = useState<CropBox>({ x: 0.14, y: 0.14, w: 0.72, h: 0.72 });
   const [lastSyncedSan, setLastSyncedSan] = useState<string | null>(null);
+  const [torchSupported, setTorchSupported] = useState<boolean>(false);
+  const [torchOn, setTorchOn] = useState<boolean>(false);
+  const [resyncFlash, setResyncFlash] = useState<boolean>(false);
 
   const scannerVideoRef = useRef<HTMLVideoElement | null>(null);
   const scannerCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
+  const resyncTimerRef = useRef<number | null>(null);
   const calibrationRef = useRef<BoardCalibration | null>(null);
   const prevFrameRef = useRef<Map<Square, SquareSample> | null>(null);
   const pendingMoveRef = useRef<{ uci: string; hits: number } | null>(null);
@@ -212,8 +218,8 @@ export default function App() {
     [autoPromoteQueen, muted, clearAutoPlayTimer]
   );
 
-  // Stop screen capture and release all media tracks cleanly
-  const stopScreenScan = useCallback(() => {
+  // Stop rear camera stream and release all media tracks cleanly
+  const stopCameraScan = useCallback(() => {
     const stream = mediaStreamRef.current;
     if (stream) {
       stream.getTracks().forEach((track) => track.stop());
@@ -222,6 +228,10 @@ export default function App() {
     if (scannerVideoRef.current) {
       scannerVideoRef.current.srcObject = null;
     }
+    if (resyncTimerRef.current) {
+      window.clearTimeout(resyncTimerRef.current);
+      resyncTimerRef.current = null;
+    }
     calibrationRef.current = null;
     prevFrameRef.current = null;
     pendingMoveRef.current = null;
@@ -229,35 +239,43 @@ export default function App() {
     setMediaStream(null);
     setScanError(null);
     setLastSyncedSan(null);
+    setTorchSupported(false);
+    setTorchOn(false);
+    setResyncFlash(false);
     setScanMode('idle');
   }, []);
 
-  // Request screen capture via Screen Capture API
-  const startScreenCapture = useCallback(async () => {
+  // Request Rear Camera stream via getUserMedia
+  const startCameraCapture = useCallback(async () => {
     setScanError(null);
 
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       setScanError(
-        'Screen capture (getDisplayMedia) is not supported in this browser. Use Chrome/Edge on desktop or Android, or continue with manual tap/drag input.'
+        'Camera access (getUserMedia) is not available in this browser context. Ensure HTTPS is enabled or continue with manual tap/drag play.'
       );
       setScanMode('calibrating');
       return;
     }
 
     try {
-      // Stop any previous stream first
+      // Stop any previous camera stream first
       if (mediaStreamRef.current) {
         mediaStreamRef.current.getTracks().forEach((t) => t.stop());
         mediaStreamRef.current = null;
       }
 
-      const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { cursor: 'never' } as MediaTrackConstraints,
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
         audio: false,
       });
 
       mediaStreamRef.current = stream;
       setMediaStream(stream);
+      setTorchOn(false);
       setScanMode('calibrating');
 
       // Attach to hidden persistent video element for uninterrupted 4 FPS canvas sampling
@@ -266,27 +284,60 @@ export default function App() {
         scannerVideoRef.current.play().catch(() => {});
       }
 
-      // Auto-cleanup if user stops sharing from OS notification bar / browser toolbar
+      // Inspect hardware torch / flashlight capability
       const videoTrack = stream.getVideoTracks()[0];
       if (videoTrack) {
+        try {
+          const caps = videoTrack.getCapabilities?.() as
+            | (MediaTrackCapabilities & { torch?: boolean })
+            | undefined;
+          setTorchSupported(Boolean(caps?.torch));
+        } catch {
+          setTorchSupported(false);
+        }
+
         videoTrack.addEventListener('ended', () => {
-          stopScreenScan();
+          stopCameraScan();
         });
+      } else {
+        setTorchSupported(false);
       }
     } catch (err) {
       const name = err instanceof DOMException ? err.name : '';
-      if (name === 'NotAllowedError' || name === 'AbortError') {
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
         setScanError(
-          'Screen share permission was cancelled. Tap "Try Screen Capture Again" and select the screen or window showing the opponent chessboard.'
+          'Camera permission was denied. Allow camera access in your browser settings and tap "Retry Rear Camera".'
+        );
+      } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+        setScanError(
+          'No rear camera was found on this device. You can continue using the instant tap/drag digital board.'
         );
       } else {
         setScanError(
-          'Unable to start screen capture on this device. You can retry or continue with instant manual tap/drag play.'
+          'Unable to start the rear camera. Please close any other app using the camera and try again.'
         );
       }
       setScanMode('calibrating');
     }
-  }, [stopScreenScan]);
+  }, [stopCameraScan]);
+
+  // Toggle hardware Torch / Flash for low-light board scanning
+  const handleToggleTorch = useCallback(async () => {
+    const track = mediaStreamRef.current?.getVideoTracks()[0];
+    if (!track || !torchSupported) return;
+    const nextTorch = !torchOn;
+    try {
+      await track.applyConstraints({
+        advanced: [{ torch: nextTorch } as MediaTrackConstraintSet],
+      });
+      setTorchOn(nextTorch);
+      // Lighting changed — refresh board baseline automatically on next tick
+      needsResyncRef.current = true;
+    } catch {
+      setTorchSupported(false);
+      setTorchOn(false);
+    }
+  }, [torchSupported, torchOn]);
 
   // Lock 8x8 crop box, capture initial tile baseline, and start 250ms auto-sync
   const handleLockAndStart = useCallback(() => {
@@ -305,23 +356,43 @@ export default function App() {
     playMoveSound('notify', muted);
   }, [cropBox, orientation, muted]);
 
-  // Re-open calibration modal over the active stream (or instant baseline re-sync)
+  // Instant Re-Sync Board baseline when camera shakes or lighting shifts
+  const handleResyncBoard = useCallback(() => {
+    const video = scannerVideoRef.current;
+    const canvas = scannerCanvasRef.current;
+    if (video && canvas && video.videoWidth > 0 && video.videoHeight > 0) {
+      const freshSamples = sampleBoardGrid(video, canvas, cropBox, orientation);
+      if (freshSamples) {
+        calibrationRef.current = buildCalibration(chessRef.current, freshSamples, orientation);
+        prevFrameRef.current = freshSamples;
+      }
+    } else {
+      needsResyncRef.current = true;
+    }
+    pendingMoveRef.current = null;
+    setResyncFlash(true);
+    if (resyncTimerRef.current) window.clearTimeout(resyncTimerRef.current);
+    resyncTimerRef.current = window.setTimeout(() => setResyncFlash(false), 1200);
+    playMoveSound('notify', muted);
+  }, [cropBox, orientation, muted]);
+
+  // Re-open 8x8 calibration modal over the active camera stream
   const handleOpenCalibration = useCallback(() => {
     if (!mediaStreamRef.current) {
-      startScreenCapture();
+      startCameraCapture();
       return;
     }
     pendingMoveRef.current = null;
     setScanMode('calibrating');
-  }, [startScreenCapture]);
+  }, [startCameraCapture]);
 
   const handleScanToggleClick = useCallback(() => {
     if (scanMode === 'idle') {
-      startScreenCapture();
+      startCameraCapture();
     } else {
-      stopScreenScan();
+      stopCameraScan();
     }
-  }, [scanMode, startScreenCapture, stopScreenScan]);
+  }, [scanMode, startCameraCapture, stopCameraScan]);
 
   // Derived board & turn state
   const turn = chessRef.current.turn();
@@ -621,31 +692,31 @@ export default function App() {
           })}
         </div>
 
-        {/* Right Controls: Prominent Scan Screen Toggle + Install App + Mute */}
+        {/* Right Controls: Prominent Camera Scan Toggle + Install App + Mute */}
         <div className="flex items-center gap-1.5 shrink-0">
           {scanMode === 'scanning' ? (
             <div className="flex items-center gap-1 bg-emerald-500/15 border border-emerald-500/50 rounded-lg px-1.5 py-0.5 shrink-0">
               <span className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300 px-1 whitespace-nowrap">
                 <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" aria-hidden="true" />
-                <span className="hidden sm:inline">Scanning Live</span>
+                <span className="hidden sm:inline">Camera Live</span>
                 <span className="sm:hidden">Live</span>
               </span>
               <button
                 type="button"
-                onClick={handleOpenCalibration}
+                onClick={handleResyncBoard}
                 className="flex items-center gap-1 px-1.5 py-1 min-h-[28px] rounded-md bg-[#0B0F19]/80 hover:bg-[#151C2C] text-[11px] font-medium text-slate-200 transition-colors whitespace-nowrap shrink-0"
-                title="Re-Sync / Calibration"
-                aria-label="Re-Sync or recalibrate screen scanner"
+                title="Re-Sync Board Baseline"
+                aria-label="Re-Sync camera board baseline"
               >
                 <RefreshCw className="w-3 h-3 text-emerald-400" aria-hidden="true" />
                 <span className="hidden md:inline">Re-Sync</span>
               </button>
               <button
                 type="button"
-                onClick={stopScreenScan}
+                onClick={stopCameraScan}
                 className="flex items-center gap-1 px-1.5 py-1 min-h-[28px] rounded-md bg-rose-500/20 hover:bg-rose-500/35 text-[11px] font-semibold text-rose-300 transition-colors whitespace-nowrap shrink-0"
-                title="Stop Scan"
-                aria-label="Stop screen scan"
+                title="Stop Camera Scan"
+                aria-label="Stop camera scan"
               >
                 <StopIcon className="w-2.5 h-2.5 fill-current" aria-hidden="true" />
                 <span>Stop</span>
@@ -656,10 +727,10 @@ export default function App() {
               type="button"
               onClick={handleScanToggleClick}
               className="flex items-center gap-1.5 rounded-lg bg-[#151C2C] hover:bg-[#1E293B] active:scale-[0.98] border border-emerald-500/45 px-2.5 py-1.5 min-h-[34px] text-[11px] sm:text-xs font-semibold text-emerald-300 transition-all whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-emerald-400"
-              title="Auto-Scan opponent chessboard via Screen Capture"
+              title="Auto-Scan chessboard using rear camera"
             >
-              <Radio className="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
-              <span>Scan Screen</span>
+              <Camera className="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+              <span>Camera Scan</span>
             </button>
           )}
           <PWAInstallButton />
@@ -766,6 +837,22 @@ export default function App() {
               </button>
             </div>
           </div>
+
+          {/* Compact 160px Docked Rear-Camera Mini-Preview (visible on top when locked & scanning) */}
+          {scanMode === 'scanning' && (
+            <CameraMiniDock
+              stream={mediaStream}
+              crop={cropBox}
+              lastSyncedSan={lastSyncedSan}
+              resyncFlash={resyncFlash}
+              torchSupported={torchSupported}
+              torchOn={torchOn}
+              onResyncBoard={handleResyncBoard}
+              onAdjustGrid={handleOpenCalibration}
+              onToggleTorch={handleToggleTorch}
+              onStopCamera={stopCameraScan}
+            />
+          )}
 
           {/* Center Dynamic Chessboard Stage (Auto-fits remaining height & width) */}
           <div
@@ -925,23 +1012,48 @@ export default function App() {
                 <div className="flex items-center gap-2 text-emerald-300 font-medium min-w-0">
                   <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" aria-hidden="true" />
                   <span className="truncate">
-                    Scanning Live{lastSyncedSan ? ` · Last: ${lastSyncedSan}` : ''}
+                    {resyncFlash
+                      ? 'Board Re-Synced'
+                      : `Camera Live${lastSyncedSan ? ` · Last: ${lastSyncedSan}` : ''}`}
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
+                  {torchSupported && (
+                    <button
+                      type="button"
+                      onClick={handleToggleTorch}
+                      aria-pressed={torchOn}
+                      className={`p-1.5 rounded-md border transition-colors ${
+                        torchOn
+                          ? 'bg-amber-400/20 border-amber-400/60 text-amber-300'
+                          : 'bg-[#0B0F19] border-slate-700/80 text-slate-300 hover:text-slate-100'
+                      }`}
+                      title="Toggle camera torch"
+                      aria-label="Toggle camera torch"
+                    >
+                      <Flashlight className="w-3 h-3" />
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={handleOpenCalibration}
+                    onClick={handleResyncBoard}
                     className="px-2 py-1 rounded-md bg-[#0B0F19] hover:bg-slate-800 border border-slate-700/80 text-[11px] font-medium text-slate-200 transition-colors whitespace-nowrap"
                   >
-                    Re-Sync / Calibrate
+                    Re-Sync Board
                   </button>
                   <button
                     type="button"
-                    onClick={stopScreenScan}
+                    onClick={handleOpenCalibration}
+                    className="px-2 py-1 rounded-md bg-[#0B0F19] hover:bg-slate-800 border border-slate-700/80 text-[11px] font-medium text-emerald-300 transition-colors whitespace-nowrap"
+                  >
+                    Grid
+                  </button>
+                  <button
+                    type="button"
+                    onClick={stopCameraScan}
                     className="px-2 py-1 rounded-md bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/40 text-[11px] font-semibold text-rose-300 transition-colors whitespace-nowrap"
                   >
-                    Stop Scan
+                    Stop
                   </button>
                 </div>
               </div>
@@ -1101,17 +1213,20 @@ export default function App() {
       />
       <canvas ref={scannerCanvasRef} className="hidden" aria-hidden="true" />
 
-      {/* Split-Screen 8x8 Board Calibration Modal */}
+      {/* Rear Camera 8x8 Board Alignment Modal */}
       {scanMode === 'calibrating' && (
-        <ScreenScannerModal
+        <CameraCalibrationModal
           stream={mediaStream}
           crop={cropBox}
           orientation={orientation}
+          torchSupported={torchSupported}
+          torchOn={torchOn}
           errorMessage={scanError}
           onChangeCrop={setCropBox}
+          onToggleTorch={handleToggleTorch}
           onLockAndStart={handleLockAndStart}
-          onCancel={stopScreenScan}
-          onRetryCapture={startScreenCapture}
+          onCancel={stopCameraScan}
+          onRetryCapture={startCameraCapture}
         />
       )}
 

@@ -1,14 +1,28 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { Color } from 'chess.js';
-import { Check, Crosshair, Move, Square, X } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  Camera,
+  Check,
+  Crosshair,
+  Flashlight,
+  Move,
+  X,
+} from 'lucide-react';
 import type { CropBox } from '../scanner/boardVision';
 
-interface ScreenScannerModalProps {
+interface CameraCalibrationModalProps {
   stream: MediaStream | null;
   crop: CropBox;
   orientation: Color;
+  torchSupported: boolean;
+  torchOn: boolean;
   errorMessage: string | null;
   onChangeCrop: (next: CropBox) => void;
+  onToggleTorch: () => void;
   onLockAndStart: () => void;
   onCancel: () => void;
   onRetryCapture: () => void;
@@ -23,26 +37,13 @@ interface PointerDrag {
   startCrop: CropBox;
 }
 
-const PRESETS: { id: string; label: string; crop: CropBox }[] = [
-  {
-    id: 'top-half',
-    label: 'Top-Half Split',
-    crop: { x: 0.04, y: 0.06, w: 0.92, h: 0.42 },
-  },
-  {
-    id: 'upper-center',
-    label: 'Upper Board',
-    crop: { x: 0.14, y: 0.08, w: 0.72, h: 0.44 },
-  },
-  {
-    id: 'center-square',
-    label: 'Center Board',
-    crop: { x: 0.24, y: 0.12, w: 0.52, h: 0.76 },
-  },
-];
+interface PinchState {
+  startDist: number;
+  startCrop: CropBox;
+}
 
 function clampCrop(c: CropBox): CropBox {
-  const minSize = 0.12;
+  const minSize = 0.16;
   const w = Math.max(minSize, Math.min(1, c.w));
   const h = Math.max(minSize, Math.min(1, c.h));
   const x = Math.max(0, Math.min(1 - w, c.x));
@@ -50,12 +51,15 @@ function clampCrop(c: CropBox): CropBox {
   return { x, y, w, h };
 }
 
-export const ScreenScannerModal: React.FC<ScreenScannerModalProps> = ({
+export const CameraCalibrationModal: React.FC<CameraCalibrationModalProps> = ({
   stream,
   crop,
   orientation,
+  torchSupported,
+  torchOn,
   errorMessage,
   onChangeCrop,
+  onToggleTorch,
   onLockAndStart,
   onCancel,
   onRetryCapture,
@@ -63,10 +67,13 @@ export const ScreenScannerModal: React.FC<ScreenScannerModalProps> = ({
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
   const frameRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<PointerDrag | null>(null);
+  const pinchRef = useRef<PinchState | null>(null);
+
   const [videoRatio, setVideoRatio] = useState<number>(16 / 9);
   const [isVideoReady, setIsVideoReady] = useState<boolean>(false);
+  const initializedSquareRef = useRef<boolean>(false);
 
-  // Bind live MediaStream to preview video
+  // Bind live rear-camera MediaStream to preview video
   useEffect(() => {
     const vid = previewVideoRef.current;
     if (!vid || !stream) return;
@@ -74,13 +81,29 @@ export const ScreenScannerModal: React.FC<ScreenScannerModalProps> = ({
     vid.srcObject = stream;
     const handleMeta = () => {
       if (vid.videoWidth && vid.videoHeight) {
-        setVideoRatio(vid.videoWidth / vid.videoHeight);
+        const ratio = vid.videoWidth / vid.videoHeight;
+        setVideoRatio(ratio);
         setIsVideoReady(true);
+
+        // Auto-center a crisp square 8x8 overlay on initial camera boot
+        if (!initializedSquareRef.current) {
+          initializedSquareRef.current = true;
+          const sizePct = 0.72;
+          if (ratio >= 1) {
+            const h = sizePct;
+            const w = Math.min(0.92, h / ratio);
+            onChangeCrop(clampCrop({ x: (1 - w) / 2, y: (1 - h) / 2, w, h }));
+          } else {
+            const w = Math.min(0.88, sizePct);
+            const h = Math.min(0.92, w * ratio);
+            onChangeCrop(clampCrop({ x: (1 - w) / 2, y: (1 - h) / 2, w, h }));
+          }
+        }
       }
     };
+
     vid.addEventListener('loadedmetadata', handleMeta);
     vid.play().catch(() => {});
-
     if (vid.readyState >= 1) {
       handleMeta();
     }
@@ -89,50 +112,43 @@ export const ScreenScannerModal: React.FC<ScreenScannerModalProps> = ({
       vid.removeEventListener('loadedmetadata', handleMeta);
       vid.srcObject = null;
     };
-  }, [stream]);
+  }, [stream, onChangeCrop]);
 
-  // Apply square-aware preset matching the actual captured video aspect ratio
-  const applyPreset = useCallback(
-    (presetId: string) => {
-      if (presetId === 'top-half') {
-        // Fit a clean square chessboard inside the top half of the captured screen
-        if (videoRatio < 1) {
-          // Portrait mobile screen (e.g. 9:20 Android Split-Screen)
-          const w = 0.94;
-          const h = Math.min(0.46, w * videoRatio);
-          onChangeCrop(clampCrop({ x: (1 - w) / 2, y: 0.05, w, h }));
-        } else {
-          // Landscape desktop/tablet screen
-          const h = 0.48;
-          const w = Math.min(0.9, h / videoRatio);
-          onChangeCrop(clampCrop({ x: (1 - w) / 2, y: 0.04, w, h }));
-        }
-      } else if (presetId === 'upper-center') {
-        if (videoRatio < 1) {
-          const w = 0.88;
-          const h = Math.min(0.42, w * videoRatio);
-          onChangeCrop(clampCrop({ x: (1 - w) / 2, y: 0.1, w, h }));
-        } else {
-          const h = 0.62;
-          const w = Math.min(0.85, h / videoRatio);
-          onChangeCrop(clampCrop({ x: (1 - w) / 2, y: 0.06, w, h }));
-        }
+  // Compute current square scale factor [0.25..0.96] for the slider
+  const maxSquareSide = videoRatio >= 1 ? crop.h : crop.w;
+  const sliderValue = Math.round(Math.max(25, Math.min(96, maxSquareSide * 100)));
+
+  const handleSizeSlider = useCallback(
+    (pct: number) => {
+      const frac = pct / 100;
+      const cx = crop.x + crop.w / 2;
+      const cy = crop.y + crop.h / 2;
+      let w: number;
+      let h: number;
+      if (videoRatio >= 1) {
+        h = frac;
+        w = Math.min(0.98, h / videoRatio);
       } else {
-        // Center square
-        if (videoRatio < 1) {
-          const w = 0.86;
-          const h = Math.min(0.8, w * videoRatio);
-          onChangeCrop(clampCrop({ x: (1 - w) / 2, y: (1 - h) / 2, w, h }));
-        } else {
-          const h = 0.78;
-          const w = Math.min(0.85, h / videoRatio);
-          onChangeCrop(clampCrop({ x: (1 - w) / 2, y: (1 - h) / 2, w, h }));
-        }
+        w = frac;
+        h = Math.min(0.98, w * videoRatio);
       }
+      onChangeCrop(clampCrop({ x: cx - w / 2, y: cy - h / 2, w, h }));
     },
-    [videoRatio, onChangeCrop]
+    [crop, videoRatio, onChangeCrop]
   );
 
+  const nudge = useCallback(
+    (dx: number, dy: number) => {
+      onChangeCrop(clampCrop({ ...crop, x: crop.x + dx, y: crop.y + dy }));
+    },
+    [crop, onChangeCrop]
+  );
+
+  const centerGrid = useCallback(() => {
+    onChangeCrop(clampCrop({ ...crop, x: (1 - crop.w) / 2, y: (1 - crop.h) / 2 }));
+  }, [crop, onChangeCrop]);
+
+  // Pointer drag / corner resize handlers
   const startDrag = (mode: DragMode) => (e: React.PointerEvent) => {
     e.stopPropagation();
     e.preventDefault();
@@ -153,7 +169,7 @@ export const ScreenScannerModal: React.FC<ScreenScannerModalProps> = ({
     const dx = (e.clientX - drag.startX) / rect.width;
     const dy = (e.clientY - drag.startY) / rect.height;
     const s = drag.startCrop;
-    const min = 0.12;
+    const min = 0.16;
 
     let next: CropBox = { ...s };
     if (drag.mode === 'move') {
@@ -188,36 +204,93 @@ export const ScreenScannerModal: React.FC<ScreenScannerModalProps> = ({
     }
   };
 
+  // Two-finger pinch-to-resize on touch devices
+  const handleTouchStart = (e: React.TouchEvent) => {
+    if (e.touches.length === 2) {
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      if (dist > 10) {
+        dragRef.current = null;
+        pinchRef.current = { startDist: dist, startCrop: { ...crop } };
+      }
+    }
+  };
+
+  const handleTouchMove = (e: React.TouchEvent) => {
+    if (e.touches.length === 2 && pinchRef.current) {
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      const scale = dist / pinchRef.current.startDist;
+      const s = pinchRef.current.startCrop;
+      const cx = s.x + s.w / 2;
+      const cy = s.y + s.h / 2;
+      const nextW = Math.max(0.16, Math.min(0.98, s.w * scale));
+      const nextH = Math.max(0.16, Math.min(0.98, s.h * scale));
+      onChangeCrop(clampCrop({ x: cx - nextW / 2, y: cy - nextH / 2, w: nextW, h: nextH }));
+    }
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent) => {
+    if (e.touches.length < 2) {
+      pinchRef.current = null;
+    }
+  };
+
   const topLeftLabel = orientation === 'w' ? 'a8' : 'h1';
   const bottomRightLabel = orientation === 'w' ? 'h1' : 'a8';
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-[#0B0F19]/90 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4"
+      className="fixed inset-0 z-50 bg-[#0B0F19]/92 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4"
       role="dialog"
       aria-modal="true"
-      aria-label="Screen Board Calibration"
+      aria-label="Rear Camera Chessboard Alignment"
     >
       <div className="w-full max-w-2xl max-h-[96dvh] bg-[#111827] border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
-        {/* Compact Modal Header */}
+        {/* Header */}
         <div className="shrink-0 px-3.5 py-2.5 border-b border-slate-800 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            <Crosshair className="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
+            <Camera className="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
             <h2 className="text-xs sm:text-sm font-semibold text-slate-100 truncate">
-              Align 8×8 Grid Over Live Chessboard
+              Camera Auto-Scan — Align 8×8 Grid
             </h2>
           </div>
-          <button
-            type="button"
-            onClick={onCancel}
-            className="min-w-[34px] min-h-[34px] rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors shrink-0"
-            aria-label="Close scanner calibration"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={onToggleTorch}
+              disabled={!torchSupported}
+              aria-pressed={torchOn}
+              title={
+                torchSupported
+                  ? torchOn
+                    ? 'Turn off camera torch'
+                    : 'Turn on camera torch for low light'
+                  : 'Torch not supported on this camera'
+              }
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 min-h-[34px] rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 ${
+                torchOn
+                  ? 'bg-amber-400/20 border-amber-400/70 text-amber-300'
+                  : 'bg-[#0B0F19] border-slate-700/80 text-slate-300 hover:text-slate-100'
+              }`}
+            >
+              <Flashlight className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Torch</span>
+            </button>
+            <button
+              type="button"
+              onClick={onCancel}
+              className="min-w-[34px] min-h-[34px] rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors shrink-0"
+              aria-label="Close camera calibration"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
-        {/* Error State (if permission denied or unsupported browser) */}
+        {/* Error State */}
         {errorMessage ? (
           <div className="p-5 flex flex-col items-center text-center gap-3">
             <p className="text-xs sm:text-sm text-slate-200 max-w-md leading-relaxed">
@@ -229,7 +302,7 @@ export const ScreenScannerModal: React.FC<ScreenScannerModalProps> = ({
                 onClick={onRetryCapture}
                 className="px-4 py-2 min-h-[40px] rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#0B0F19] text-xs font-semibold transition-colors whitespace-nowrap"
               >
-                Try Screen Capture Again
+                Retry Rear Camera
               </button>
               <button
                 type="button"
@@ -242,34 +315,19 @@ export const ScreenScannerModal: React.FC<ScreenScannerModalProps> = ({
           </div>
         ) : (
           <>
-            {/* Quick Split-Screen Preset Buttons */}
-            <div className="shrink-0 px-3.5 py-2 border-b border-slate-800/70 flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-1.5 flex-wrap">
-                {PRESETS.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => applyPreset(preset.id)}
-                    className="flex items-center gap-1 px-2.5 py-1.5 min-h-[32px] rounded-lg bg-[#0B0F19] hover:bg-slate-800 border border-slate-700/80 text-[11px] font-medium text-slate-200 transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <Square className="w-3 h-3 text-emerald-400" aria-hidden="true" />
-                    <span>{preset.label}</span>
-                  </button>
-                ))}
-              </div>
-              <span className="text-[11px] text-slate-400 hidden sm:inline">
-                Drag box to move · Drag corners to resize
-              </span>
-            </div>
-
-            {/* Live Screen Preview + Interactive 8x8 Calibration Overlay */}
-            <div className="flex-1 min-h-0 p-2.5 sm:p-3.5 flex items-center justify-center bg-[#080B13] overflow-hidden">
+            {/* Live Camera Feed + Semi-Transparent 8x8 Grid Overlay (Pinch & Drag supported) */}
+            <div
+              className="flex-1 min-h-0 p-2 sm:p-3 flex items-center justify-center bg-[#060911] overflow-hidden"
+              onTouchStart={handleTouchStart}
+              onTouchMove={handleTouchMove}
+              onTouchEnd={handleTouchEnd}
+            >
               <div
                 ref={frameRef}
-                className="relative max-w-full max-h-full overflow-hidden rounded-lg border border-slate-800 bg-black select-none"
+                className="relative max-w-full max-h-full overflow-hidden rounded-xl border border-slate-800 bg-black select-none"
                 style={{
                   aspectRatio: `${videoRatio}`,
-                  height: 'min(48dvh, 420px)',
+                  height: 'min(44dvh, 380px)',
                   width: 'auto',
                   maxWidth: '100%',
                   touchAction: 'none',
@@ -285,14 +343,13 @@ export const ScreenScannerModal: React.FC<ScreenScannerModalProps> = ({
 
                 {!isVideoReady && (
                   <div className="absolute inset-0 flex items-center justify-center bg-[#0B0F19]/80 text-xs text-slate-300">
-                    Waiting for screen video stream…
+                    Starting rear camera…
                   </div>
                 )}
 
-                {/* Dimmed outside mask */}
                 {isVideoReady && (
                   <div
-                    className="absolute border-2 border-emerald-400 shadow-[0_0_0_9999px_rgba(6,10,18,0.62)] cursor-move"
+                    className="absolute border-2 border-emerald-400 bg-emerald-500/[0.04] shadow-[0_0_0_9999px_rgba(6,10,18,0.58)] cursor-move"
                     style={{
                       left: `${crop.x * 100}%`,
                       top: `${crop.y * 100}%`,
@@ -305,7 +362,7 @@ export const ScreenScannerModal: React.FC<ScreenScannerModalProps> = ({
                     onPointerUp={endDrag}
                     onPointerCancel={endDrag}
                   >
-                    {/* Crisp 8x8 Alignment Grid */}
+                    {/* Crisp Semi-Transparent 8x8 Grid */}
                     <svg
                       viewBox="0 0 80 80"
                       preserveAspectRatio="none"
@@ -321,7 +378,7 @@ export const ScreenScannerModal: React.FC<ScreenScannerModalProps> = ({
                             y2={80}
                             stroke="#34D399"
                             strokeOpacity="0.65"
-                            strokeWidth="0.5"
+                            strokeWidth="0.55"
                           />
                           <line
                             x1={0}
@@ -330,13 +387,13 @@ export const ScreenScannerModal: React.FC<ScreenScannerModalProps> = ({
                             y2={pos}
                             stroke="#34D399"
                             strokeOpacity="0.65"
-                            strokeWidth="0.5"
+                            strokeWidth="0.55"
                           />
                         </React.Fragment>
                       ))}
                     </svg>
 
-                    {/* Corner Orientation Markers (a8 / h1) */}
+                    {/* Orientation Corner Markers */}
                     <span className="absolute top-0.5 left-1 font-mono text-[9px] font-bold text-emerald-300 bg-[#0B0F19]/80 px-1 rounded pointer-events-none">
                       {topLeftLabel}
                     </span>
@@ -344,14 +401,14 @@ export const ScreenScannerModal: React.FC<ScreenScannerModalProps> = ({
                       {bottomRightLabel}
                     </span>
 
-                    {/* Center Drag Affordance */}
+                    {/* Center Drag Handle */}
                     <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                      <div className="w-7 h-7 rounded-full bg-[#0B0F19]/65 border border-emerald-400/70 flex items-center justify-center">
+                      <div className="w-7 h-7 rounded-full bg-[#0B0F19]/60 border border-emerald-400/70 flex items-center justify-center">
                         <Move className="w-3.5 h-3.5 text-emerald-300" />
                       </div>
                     </div>
 
-                    {/* 4 Corner Touch Resize Handles */}
+                    {/* 4 Corner Resize Handles */}
                     {(
                       [
                         { mode: 'nw', pos: '-top-3 -left-3 cursor-nwse-resize' },
@@ -378,14 +435,81 @@ export const ScreenScannerModal: React.FC<ScreenScannerModalProps> = ({
               </div>
             </div>
 
-            {/* Footer Controls */}
+            {/* Compact Slider & Precision Nudge Controls */}
+            <div className="shrink-0 px-3.5 py-2 border-t border-slate-800/80 bg-[#0E1422] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              {/* Grid Size Slider */}
+              <label className="flex items-center gap-2.5 flex-1 min-w-0">
+                <span className="text-[11px] font-medium text-slate-400 whitespace-nowrap">
+                  Grid Size
+                </span>
+                <input
+                  type="range"
+                  min={25}
+                  max={96}
+                  value={sliderValue}
+                  onChange={(e) => handleSizeSlider(Number(e.target.value))}
+                  className="flex-1 accent-emerald-500 h-1.5 bg-slate-800 rounded-lg cursor-pointer"
+                  aria-label="Resize 8x8 alignment grid"
+                />
+                <span className="font-mono tabular-nums text-[11px] text-emerald-400 w-8 text-right shrink-0">
+                  {sliderValue}%
+                </span>
+              </label>
+
+              {/* Precision Nudge Controls */}
+              <div className="flex items-center justify-center sm:justify-end gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => nudge(-0.015, 0)}
+                  className="min-w-[34px] min-h-[34px] rounded-lg bg-[#111827] hover:bg-slate-800 border border-slate-800 flex items-center justify-center text-slate-300"
+                  aria-label="Nudge grid left"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => nudge(0, -0.015)}
+                  className="min-w-[34px] min-h-[34px] rounded-lg bg-[#111827] hover:bg-slate-800 border border-slate-800 flex items-center justify-center text-slate-300"
+                  aria-label="Nudge grid up"
+                >
+                  <ArrowUp className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={centerGrid}
+                  className="min-w-[34px] min-h-[34px] rounded-lg bg-[#111827] hover:bg-slate-800 border border-slate-800 flex items-center justify-center text-emerald-400"
+                  title="Center 8x8 grid"
+                  aria-label="Center 8x8 grid"
+                >
+                  <Crosshair className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => nudge(0, 0.015)}
+                  className="min-w-[34px] min-h-[34px] rounded-lg bg-[#111827] hover:bg-slate-800 border border-slate-800 flex items-center justify-center text-slate-300"
+                  aria-label="Nudge grid down"
+                >
+                  <ArrowDown className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => nudge(0.015, 0)}
+                  className="min-w-[34px] min-h-[34px] rounded-lg bg-[#111827] hover:bg-slate-800 border border-slate-800 flex items-center justify-center text-slate-300"
+                  aria-label="Nudge grid right"
+                >
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {/* Footer Action Bar */}
             <div className="shrink-0 px-3.5 py-2.5 border-t border-slate-800 flex items-center justify-between gap-2">
               <button
                 type="button"
                 onClick={onCancel}
                 className="px-3.5 py-2 min-h-[40px] rounded-xl bg-[#0B0F19] border border-slate-700/80 text-xs font-medium text-slate-300 hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
               >
-                Stop Scan
+                Cancel
               </button>
               <button
                 type="button"
@@ -394,7 +518,7 @@ export const ScreenScannerModal: React.FC<ScreenScannerModalProps> = ({
                 className="flex items-center gap-1.5 px-4 py-2 min-h-[40px] rounded-xl bg-emerald-500 hover:bg-emerald-400 active:scale-[0.98] disabled:opacity-40 text-[#0B0F19] text-xs sm:text-sm font-semibold transition-all whitespace-nowrap shrink-0"
               >
                 <Check className="w-4 h-4" aria-hidden="true" />
-                <span>Lock &amp; Start Auto-Sync</span>
+                <span>Lock Board &amp; Start</span>
               </button>
             </div>
           </>
