@@ -2,6 +2,9 @@ import React, { useCallback, useMemo, useRef, useState } from 'react';
 import type { Chess, Color, PieceSymbol, Square } from 'chess.js';
 import { ChessPiece } from './ChessPieces';
 
+export type BoardPieceMap = Map<Square, { color: Color; type: PieceSymbol }>;
+export type EditTool = 'move-remove' | { color: Color; type: PieceSymbol };
+
 interface ChessBoardProps {
   chess: Chess;
   fen: string;
@@ -13,6 +16,12 @@ interface ChessBoardProps {
   lastMoveTo: string | null;
   autoPromoteQueen: boolean;
   onMove: (from: Square, to: Square, promotion?: PieceSymbol) => boolean;
+  /* Live Board Editor props */
+  editMode?: boolean;
+  editBoard?: BoardPieceMap | null;
+  editTool?: EditTool;
+  onEditMovePiece?: (from: Square, to: Square) => void;
+  onEditTapSquare?: (square: Square) => void;
 }
 
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] as const;
@@ -57,16 +66,24 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   lastMoveTo,
   autoPromoteQueen,
   onMove,
+  editMode = false,
+  editBoard = null,
+  editTool = 'move-remove',
+  onEditMovePiece,
+  onEditTapSquare,
 }) => {
   const boardRef = useRef<HTMLDivElement | null>(null);
   const [selectedSquare, setSelectedSquare] = useState<Square | null>(null);
   const [dragState, setDragState] = useState<DragState | null>(null);
   const [pendingPromo, setPendingPromo] = useState<{ from: Square; to: Square; color: Color } | null>(null);
 
-  // Sync piece map from chess.js for the current FEN
+  // Sync piece map from editBoard (when editing) or chess.js (when playing)
   const boardMap = useMemo(() => {
+    if (editMode && editBoard) {
+      return editBoard;
+    }
     void fen;
-    const map = new Map<Square, { color: Color; type: PieceSymbol }>();
+    const map: BoardPieceMap = new Map();
     const grid = chess.board();
     for (let r = 0; r < 8; r++) {
       for (let c = 0; c < 8; c++) {
@@ -77,10 +94,11 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       }
     }
     return map;
-  }, [chess, fen]);
+  }, [chess, fen, editMode, editBoard]);
 
-  // Checked king square highlight
+  // Checked king square highlight (hidden in Edit Mode)
   const checkedKingSquare = useMemo<Square | null>(() => {
+    if (editMode) return null;
     void fen;
     if (!chess.inCheck()) return null;
     const turn = chess.turn();
@@ -88,14 +106,14 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       if (piece.type === 'k' && piece.color === turn) return sq;
     }
     return null;
-  }, [chess, fen, boardMap]);
+  }, [chess, fen, boardMap, editMode]);
 
-  // Legal destination squares for currently selected OR dragged piece
-  const activeOrigin = dragState?.from ?? selectedSquare;
+  // Legal destination squares for currently selected OR dragged piece (normal play mode only)
+  const activeOrigin = editMode ? null : dragState?.from ?? selectedSquare;
   const legalTargets = useMemo(() => {
     void fen;
     const map = new Map<Square, { isCapture: boolean; isPromotion: boolean }>();
-    if (!activeOrigin) return map;
+    if (!activeOrigin || editMode) return map;
     const moves = chess.moves({ square: activeOrigin, verbose: true });
     for (const m of moves) {
       map.set(m.to as Square, {
@@ -104,7 +122,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       });
     }
     return map;
-  }, [chess, fen, activeOrigin]);
+  }, [chess, fen, activeOrigin, editMode]);
 
   const tryCommitMove = useCallback(
     (from: Square, to: Square): boolean => {
@@ -151,6 +169,33 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       if (!sq) return;
 
       const piece = boardMap.get(sq);
+
+      // LIVE BOARD EDITOR INTERACTION:
+      // - Pressing any piece allows free drag to any square (ignoring legal rules)
+      // - Pure tap on a square either places the selected palette piece OR removes the tapped piece
+      if (editMode) {
+        setSelectedSquare(null);
+        if (piece) {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          const rect = boardRef.current?.getBoundingClientRect();
+          const localX = rect ? e.clientX - rect.left : 0;
+          const localY = rect ? e.clientY - rect.top : 0;
+          setDragState({
+            from: sq,
+            piece,
+            startX: localX,
+            startY: localY,
+            currentX: localX,
+            currentY: localY,
+            isDragging: false,
+            hoverSquare: sq,
+          });
+        } else {
+          onEditTapSquare?.(sq);
+        }
+        return;
+      }
+
       const turn = chess.turn();
 
       // If a square is already selected and user taps a legal destination, move immediately!
@@ -175,12 +220,22 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
           isDragging: false,
           hoverSquare: sq,
         });
-        setSelectedSquare((prev) => (prev === sq ? sq : sq));
+        setSelectedSquare(sq);
       } else {
         setSelectedSquare(null);
       }
     },
-    [pendingPromo, clientPointToSquare, boardMap, chess, selectedSquare, legalTargets, tryCommitMove]
+    [
+      pendingPromo,
+      clientPointToSquare,
+      boardMap,
+      editMode,
+      onEditTapSquare,
+      chess,
+      selectedSquare,
+      legalTargets,
+      tryCommitMove,
+    ]
   );
 
   const handlePointerMove = useCallback(
@@ -218,6 +273,19 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       }
       const dropSquare = clientPointToSquare(e.clientX, e.clientY);
 
+      if (editMode) {
+        if (dragState.isDragging) {
+          if (dropSquare && dropSquare !== dragState.from) {
+            onEditMovePiece?.(dragState.from, dropSquare);
+          }
+        } else {
+          // Pure tap in Edit Mode: remove piece (in move-remove tool) or replace/toggle with palette piece
+          onEditTapSquare?.(dragState.from);
+        }
+        setDragState(null);
+        return;
+      }
+
       if (dragState.isDragging) {
         if (dropSquare && dropSquare !== dragState.from) {
           const moved = tryCommitMove(dragState.from, dropSquare);
@@ -231,7 +299,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       }
       setDragState(null);
     },
-    [dragState, clientPointToSquare, tryCommitMove]
+    [dragState, clientPointToSquare, editMode, onEditMovePiece, onEditTapSquare, tryCommitMove]
   );
 
   const handlePointerCancel = useCallback(() => {
@@ -253,9 +321,9 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     return list;
   }, [orientation]);
 
-  // SVG Best Move Arrow geometry in 0..800 coordinate space
+  // SVG Best Move Arrow geometry in 0..800 coordinate space (hidden in Edit Mode)
   const arrowGeometry = useMemo(() => {
-    if (!bestMoveFrom || !bestMoveTo || bestMoveFrom === bestMoveTo) return null;
+    if (editMode || !bestMoveFrom || !bestMoveTo || bestMoveFrom === bestMoveTo) return null;
     const start = squareToCoords(bestMoveFrom, orientation);
     const end = squareToCoords(bestMoveTo, orientation);
 
@@ -272,7 +340,6 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     const ux = dx / dist;
     const uy = dy / dist;
 
-    // Trim start slightly from piece center and stop shaft before arrowhead tip
     const headLen = 30;
     const headWidth = 22;
     const shaftWidth = 13;
@@ -286,7 +353,6 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     const baseX = tipX - ux * headLen;
     const baseY = tipY - uy * headLen;
 
-    // Perpendicular unit vector
     const px = -uy;
     const py = ux;
 
@@ -301,7 +367,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     ].join(' ');
 
     return { points, sx, sy, tipX, tipY };
-  }, [bestMoveFrom, bestMoveTo, orientation]);
+  }, [editMode, bestMoveFrom, bestMoveTo, orientation]);
 
   const sqSize = boardSize / 8;
 
@@ -313,24 +379,28 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
       style={{ width: boardSize, height: boardSize, touchAction: 'none' }}
-      className="relative rounded-xl overflow-hidden border border-slate-700/70 shadow-[0_14px_40px_rgba(0,0,0,0.65)] select-none bg-[#1E293B]"
+      className={`relative rounded-xl overflow-hidden shadow-[0_14px_40px_rgba(0,0,0,0.65)] select-none bg-[#1E293B] ${
+        editMode
+          ? 'border-2 border-amber-400/85'
+          : 'border border-slate-700/70'
+      }`}
       role="grid"
-      aria-label="Interactive Chessboard"
+      aria-label={editMode ? 'Live Board Editor' : 'Interactive Chessboard'}
+      data-edit-tool={typeof editTool === 'string' ? editTool : `${editTool.color}${editTool.type}`}
     >
       {/* 8x8 Square Grid */}
       <div className="grid grid-cols-8 grid-rows-8 w-full h-full">
         {squares.map(({ sq, row, col, isLight }) => {
           const piece = boardMap.get(sq);
           const isHiddenByDrag = dragState?.isDragging && dragState.from === sq;
-          const isSelected = selectedSquare === sq;
-          const isBestFrom = bestMoveFrom === sq;
-          const isBestTo = bestMoveTo === sq;
-          const isLastMove = lastMoveFrom === sq || lastMoveTo === sq;
+          const isSelected = !editMode && selectedSquare === sq;
+          const isBestFrom = !editMode && bestMoveFrom === sq;
+          const isBestTo = !editMode && bestMoveTo === sq;
+          const isLastMove = !editMode && (lastMoveFrom === sq || lastMoveTo === sq);
           const isCheckedKing = checkedKingSquare === sq;
           const isDragHover = dragState?.isDragging && dragState.hoverSquare === sq;
           const targetInfo = legalTargets.get(sq);
 
-          // High-contrast dark fintech/tournament square colors
           const baseBg = isLight ? 'bg-[#C4D0DF]' : 'bg-[#46576E]';
 
           return (
@@ -361,8 +431,14 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
               )}
 
               {/* Drag hover highlight */}
-              {isDragHover && targetInfo && (
-                <div className="absolute inset-0 ring-2 ring-inset ring-emerald-300 bg-emerald-400/20 pointer-events-none" />
+              {isDragHover && (editMode || targetInfo) && (
+                <div
+                  className={`absolute inset-0 ring-2 ring-inset pointer-events-none ${
+                    editMode
+                      ? 'ring-amber-300 bg-amber-400/25'
+                      : 'ring-emerald-300 bg-emerald-400/20'
+                  }`}
+                />
               )}
 
               {/* Checked King radial crimson highlight */}
@@ -464,7 +540,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       )}
 
       {/* Inline Manual Promotion Picker (when Auto-Promote Queen is OFF) */}
-      {pendingPromo && (
+      {pendingPromo && !editMode && (
         <div
           className="absolute inset-0 z-50 bg-[#0B0F19]/75 backdrop-blur-[2px] flex items-center justify-center p-4"
           onPointerDown={(e) => e.stopPropagation()}
